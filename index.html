@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WireGuard AllowedIPs: исключения подсетей</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    body { margin: 24px; max-width: 1100px; }
+    h1 { margin: 0 0 12px 0; font-size: 20px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 14px; }
+    label { display: block; font-size: 13px; margin: 10px 0 6px; color: #333; }
+    input[type="text"], textarea {
+      width: 100%; box-sizing: border-box;
+      border: 1px solid #ccc; border-radius: 8px;
+      padding: 10px; font-size: 14px;
+      outline: none;
+    }
+    textarea { min-height: 220px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .btns { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+    button {
+      border: 1px solid #ccc; background: #fafafa;
+      padding: 10px 12px; border-radius: 8px;
+      cursor: pointer; font-size: 14px;
+    }
+    button:hover { background: #f0f0f0; }
+    .hint { font-size: 12px; color: #555; line-height: 1.35; margin-top: 8px; }
+    .error { color: #b00020; font-size: 13px; white-space: pre-wrap; margin-top: 10px; }
+    .ok { color: #1b5e20; font-size: 13px; white-space: pre-wrap; margin-top: 10px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <h1>WireGuard AllowedIPs: “всё, кроме исключений” (IPv4)</h1>
+
+  <div class="row">
+    <div class="card">
+      <label for="baseCidr">Базовая сеть (внутри неё делаем исключения)</label>
+      <input id="baseCidr" type="text" value="0.0.0.0/0" class="mono" />
+
+      <label for="excludeList">Исключить (IP и/или CIDR). Можно через пробел/запятую/перенос строки</label>
+      <textarea id="excludeList" class="mono" placeholder="Примеры:
+1.1.1.1
+8.8.8.8
+10.0.0.0/24"></textarea>
+
+      <div class="btns">
+        <button id="btnCompute">Посчитать AllowedIPs</button>
+        <button id="btnClear">Очистить</button>
+        <button id="btnExample">Заполнить пример</button>
+      </div>
+
+      <div class="hint">
+        Алгоритм строит дополнение к списку исключений внутри базовой сети и разлагает интервалы в максимально крупные CIDR-блоки.
+        Поддерживается IPv4, исключения могут быть как одиночные IP, так и подсети CIDR.
+      </div>
+
+      <div id="status" class=""></div>
+    </div>
+
+    <div class="card">
+      <label for="cidrOut">CIDR для AllowedIPs (по одному в строке)</label>
+      <textarea id="cidrOut" class="mono" readonly></textarea>
+
+      <label for="wgLine">Готовая строка для WireGuard</label>
+      <textarea id="wgLine" class="mono" readonly></textarea>
+
+      <div class="btns">
+        <button id="btnCopyCidrs">Скопировать CIDR</button>
+        <button id="btnCopyWg">Скопировать строку AllowedIPs</button>
+      </div>
+
+      <div class="hint">
+        Для WireGuard обычно используют формат: <span class="mono">AllowedIPs = 0.0.0.0/1, 128.0.0.0/1, ...</span><br>
+        Здесь будет сгенерирована эквивалентная разрезка с учётом ваших исключений.
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const MAX_IPV4 = (1n << 32n) - 1n;
+
+    function showStatus(message, kind) {
+      const status = document.getElementById("status");
+      status.className = kind === "error" ? "error" : "ok";
+      status.textContent = message || "";
+    }
+
+    function splitTokens(text) {
+      return text
+        .split(/[\s,;]+/g)
+        .map(s => s.trim())
+        .filter(Boolean);
+    }
+
+    function isValidOctet(o) {
+      if (!/^\d+$/.test(o)) return false;
+      const n = Number(o);
+      return Number.isInteger(n) && n >= 0 && n <= 255;
+    }
+
+    function ipToBigInt(ip) {
+      const parts = ip.split(".");
+      if (parts.length !== 4) throw new Error(`Некорректный IPv4: "${ip}"`);
+      for (const p of parts) {
+        if (!isValidOctet(p)) throw new Error(`Некорректный IPv4: "${ip}"`);
+      }
+      const a = BigInt(parts[0]);
+      const b = BigInt(parts[1]);
+      const c = BigInt(parts[2]);
+      const d = BigInt(parts[3]);
+      return (a << 24n) | (b << 16n) | (c << 8n) | d;
+    }
+
+    function bigIntToIp(x) {
+      if (x < 0n || x > MAX_IPV4) throw new Error("IP вне диапазона IPv4");
+      const a = Number((x >> 24n) & 255n);
+      const b = Number((x >> 16n) & 255n);
+      const c = Number((x >> 8n) & 255n);
+      const d = Number(x & 255n);
+      return `${a}.${b}.${c}.${d}`;
+    }
+
+    function parseCidr(cidr) {
+      const m = cidr.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/);
+      if (!m) throw new Error(`Некорректный CIDR: "${cidr}"`);
+      const ip = m[1];
+      const prefix = Number(m[2]);
+      if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+        throw new Error(`Некорректный префикс в CIDR: "${cidr}"`);
+      }
+      const ipInt = ipToBigInt(ip);
+
+      const hostBits = 32 - prefix;
+      const mask = prefix === 0 ? 0n : ((MAX_IPV4 << BigInt(hostBits)) & MAX_IPV4);
+      const network = ipInt & mask;
+      const broadcast = network | (MAX_IPV4 >> BigInt(prefix));
+
+      return { start: network, end: broadcast, prefix };
+    }
+
+    function parseExcludeItem(token) {
+      if (token.includes("/")) {
+        const r = parseCidr(token);
+        return { start: r.start, end: r.end, raw: token };
+      } else {
+        const ip = ipToBigInt(token);
+        return { start: ip, end: ip, raw: token };
+      }
+    }
+
+    function intersectRange(a, b) {
+      const start = a.start > b.start ? a.start : b.start;
+      const end = a.end < b.end ? a.end : b.end;
+      if (start > end) return null;
+      return { start, end };
+    }
+
+    function sortAndMergeRanges(ranges) {
+      if (ranges.length === 0) return [];
+      const sorted = ranges
+        .slice()
+        .sort((r1, r2) => (r1.start < r2.start ? -1 : r1.start > r2.start ? 1 : 0));
+
+      const merged = [];
+      let cur = { start: sorted[0].start, end: sorted[0].end };
+
+      for (let i = 1; i < sorted.length; i++) {
+        const r = sorted[i];
+        if (r.start <= cur.end + 1n) {
+          cur.end = r.end > cur.end ? r.end : cur.end;
+        } else {
+          merged.push(cur);
+          cur = { start: r.start, end: r.end };
+        }
+      }
+      merged.push(cur);
+      return merged;
+    }
+
+    function subtractRanges(base, excludesMerged) {
+      const allowed = [];
+      let cursor = base.start;
+
+      for (const ex of excludesMerged) {
+        if (ex.start > cursor) {
+          allowed.push({ start: cursor, end: ex.start - 1n });
+        }
+        if (ex.end + 1n > cursor) cursor = ex.end + 1n;
+        if (cursor > base.end) break;
+      }
+
+      if (cursor <= base.end) {
+        allowed.push({ start: cursor, end: base.end });
+      }
+      return allowed;
+    }
+
+    function bigIntLog2(x) {
+      let n = 0n;
+      let v = x;
+      while (v > 1n) {
+        v >>= 1n;
+        n++;
+      }
+      return n;
+    }
+
+    function highestPowerOfTwoLE(x) {
+      return 1n << bigIntLog2(x);
+    }
+
+    function rangeToCidrs(start, end) {
+      const cidrs = [];
+      let cur = start;
+
+      while (cur <= end) {
+        let lowBit;
+        if (cur === 0n) {
+          lowBit = 1n << 32n; 
+        } else {
+          lowBit = cur & (-cur);
+        }
+
+        const remaining = end - cur + 1n;
+        const maxByRemaining = highestPowerOfTwoLE(remaining);
+        const blockSize = lowBit < maxByRemaining ? lowBit : maxByRemaining;
+
+        const prefix = 32n - bigIntLog2(blockSize);
+        cidrs.push(`${bigIntToIp(cur)}/${prefix.toString()}`);
+
+        cur += blockSize;
+      }
+      return cidrs;
+    }
+
+    function computeAllowedCidrs(baseCidrText, excludeText) {
+      const base = parseCidr(baseCidrText);
+      const baseRange = { start: base.start, end: base.end };
+
+      const tokens = splitTokens(excludeText);
+      const excludeRangesRaw = tokens.map(parseExcludeItem);
+
+      const excludeRanges = [];
+      for (const ex of excludeRangesRaw) {
+        const ix = intersectRange(baseRange, ex);
+        if (ix) excludeRanges.push(ix);
+      }
+
+      const excludesMerged = sortAndMergeRanges(excludeRanges);
+      const allowedRanges = subtractRanges(baseRange, excludesMerged);
+
+      const cidrs = [];
+      for (const r of allowedRanges) {
+        cidrs.push(...rangeToCidrs(r.start, r.end));
+      }
+      return cidrs;
+    }
+
+    async function copyToClipboard(text) {
+      await navigator.clipboard.writeText(text);
+    }
+
+    document.getElementById("btnCompute").addEventListener("click", () => {
+      try {
+        showStatus("", "ok");
+        const baseCidr = document.getElementById("baseCidr").value.trim();
+        const excludeList = document.getElementById("excludeList").value;
+
+        const cidrs = computeAllowedCidrs(baseCidr, excludeList);
+
+        const cidrOut = document.getElementById("cidrOut");
+        const wgLine = document.getElementById("wgLine");
+
+        cidrOut.value = cidrs.join("\n");
+        wgLine.value = cidrs.length ? `AllowedIPs = ${cidrs.join(", ")}` : "";
+
+        showStatus(`Готово. Сгенерировано CIDR: ${cidrs.length}`, "ok");
+      } catch (e) {
+        document.getElementById("cidrOut").value = "";
+        document.getElementById("wgLine").value = "";
+        showStatus(String(e && e.message ? e.message : e), "error");
+      }
+    });
+
+    document.getElementById("btnClear").addEventListener("click", () => {
+      document.getElementById("excludeList").value = "";
+      document.getElementById("cidrOut").value = "";
+      document.getElementById("wgLine").value = "";
+      showStatus("", "ok");
+    });
+
+    document.getElementById("btnExample").addEventListener("click", () => {
+      document.getElementById("baseCidr").value = "0.0.0.0/0";
+      document.getElementById("excludeList").value = "1.1.1.1\n8.8.8.8\n10.0.0.0/24";
+      showStatus("Пример заполнен. Нажмите «Посчитать AllowedIPs».", "ok");
+    });
+
+    document.getElementById("btnCopyCidrs").addEventListener("click", async () => {
+      try {
+        const text = document.getElementById("cidrOut").value;
+        if (!text.trim()) return;
+        await copyToClipboard(text);
+        showStatus("CIDR скопированы в буфер обмена.", "ok");
+      } catch (e) {
+        showStatus("Не удалось скопировать (возможно, блокировка браузера).", "error");
+      }
+    });
+
+    document.getElementById("btnCopyWg").addEventListener("click", async () => {
+      try {
+        const text = document.getElementById("wgLine").value;
+        if (!text.trim()) return;
+        await copyToClipboard(text);
+        showStatus("Строка AllowedIPs скопирована в буфер обмена.", "ok");
+      } catch (e) {
+        showStatus("Не удалось скопировать (возможно, блокировка браузера).", "error");
+      }
+    });
+  </script>
+</body>
+</html>
