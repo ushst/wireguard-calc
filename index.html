@@ -45,8 +45,16 @@
 8.8.8.8
 10.0.0.0/24"></textarea>
 
+      <label for="allowedIn">Или вставьте существующий AllowedIPs для обратного разбора</label>
+      <textarea id="allowedIn" class="mono" placeholder="Пример:
+AllowedIPs = 0.0.0.0/1, 128.0.0.0/1
+или
+0.0.0.0/1
+128.0.0.0/1"></textarea>
+
       <div class="btns">
         <button id="btnCompute">Посчитать AllowedIPs</button>
+        <button id="btnParseAllowed">Разобрать AllowedIPs</button>
         <button id="btnClear">Очистить</button>
         <button id="btnExample">Заполнить пример</button>
       </div>
@@ -92,6 +100,11 @@
         .split(/[\s,;]+/g)
         .map(s => s.trim())
         .filter(Boolean);
+    }
+
+    function splitAllowedTokens(text) {
+      const normalized = text.replace(/AllowedIPs\s*=/gi, " ");
+      return splitTokens(normalized);
     }
 
     function isValidOctet(o) {
@@ -235,6 +248,14 @@
       return cidrs;
     }
 
+    function rangesToCidrs(ranges) {
+      const cidrs = [];
+      for (const r of ranges) {
+        cidrs.push(...rangeToCidrs(r.start, r.end));
+      }
+      return cidrs;
+    }
+
     function computeAllowedCidrs(baseCidrText, excludeText) {
       const base = parseCidr(baseCidrText);
       const baseRange = { start: base.start, end: base.end };
@@ -250,12 +271,25 @@
 
       const excludesMerged = sortAndMergeRanges(excludeRanges);
       const allowedRanges = subtractRanges(baseRange, excludesMerged);
+      return rangesToCidrs(allowedRanges);
+    }
 
-      const cidrs = [];
-      for (const r of allowedRanges) {
-        cidrs.push(...rangeToCidrs(r.start, r.end));
+    function computeExcludesFromAllowed(baseCidrText, allowedText) {
+      const base = parseCidr(baseCidrText);
+      const baseRange = { start: base.start, end: base.end };
+
+      const tokens = splitAllowedTokens(allowedText);
+      const allowedRangesRaw = tokens.map(parseExcludeItem);
+
+      const allowedRanges = [];
+      for (const al of allowedRangesRaw) {
+        const ix = intersectRange(baseRange, al);
+        if (ix) allowedRanges.push(ix);
       }
-      return cidrs;
+
+      const allowedMerged = sortAndMergeRanges(allowedRanges);
+      const excludes = subtractRanges(baseRange, allowedMerged);
+      return rangesToCidrs(excludes);
     }
 
     async function copyToClipboard(text) {
@@ -284,8 +318,33 @@
       }
     });
 
+    document.getElementById("btnParseAllowed").addEventListener("click", () => {
+      try {
+        showStatus("", "ok");
+        const baseCidr = document.getElementById("baseCidr").value.trim();
+        const allowedIn = document.getElementById("allowedIn").value;
+
+        const excludeCidrs = computeExcludesFromAllowed(baseCidr, allowedIn);
+        document.getElementById("excludeList").value = excludeCidrs.join("\n");
+
+        const normalizedAllowed = computeAllowedCidrs(baseCidr, document.getElementById("excludeList").value);
+        document.getElementById("cidrOut").value = normalizedAllowed.join("\n");
+        document.getElementById("wgLine").value = normalizedAllowed.length
+          ? `AllowedIPs = ${normalizedAllowed.join(", ")}`
+          : "";
+
+        showStatus(`Готово. Восстановлено исключений CIDR: ${excludeCidrs.length}`, "ok");
+      } catch (e) {
+        document.getElementById("excludeList").value = "";
+        document.getElementById("cidrOut").value = "";
+        document.getElementById("wgLine").value = "";
+        showStatus(String(e && e.message ? e.message : e), "error");
+      }
+    });
+
     document.getElementById("btnClear").addEventListener("click", () => {
       document.getElementById("excludeList").value = "";
+      document.getElementById("allowedIn").value = "";
       document.getElementById("cidrOut").value = "";
       document.getElementById("wgLine").value = "";
       showStatus("", "ok");
